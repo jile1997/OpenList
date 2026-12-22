@@ -53,17 +53,17 @@ func (t *DownloadTask) Run() error {
 	defer func() {
 		t.Signal = nil
 	}()
-	gid, err := t.tool.AddURL(&AddUrlArgs{
-		Ctx:     t.Ctx(),
-		Url:     t.Url,
-		UID:     t.ID,
-		TempDir: t.TempDir,
-		Signal:  t.Signal,
-	})
-	if err != nil {
-		return err
+	// Retry polling the accepted 115 task, never submit the same URL again.
+	if t.GID == "" || (t.tool.Name() != "115 Cloud" && t.tool.Name() != "115 Open") {
+		gid, err := t.tool.AddURL(&AddUrlArgs{
+			Ctx: t.Ctx(), Url: t.Url, UID: t.ID, TempDir: t.TempDir, Signal: t.Signal,
+		})
+		if err != nil {
+			return err
+		}
+		t.GID = gid
 	}
-	t.GID = gid
+	var err error
 	var ok bool
 outer:
 	for {
@@ -148,6 +148,9 @@ outer:
 // Update download status, return true if download completed
 func (t *DownloadTask) Update() (bool, error) {
 	info, err := t.tool.Status(t)
+	if info == nil && err == nil {
+		err = errors.New("offline download tool returned an empty status")
+	}
 	if err != nil {
 		t.callStatusRetried++
 		log.Errorf("failed to get status of %s, retried %d times", t.ID, t.callStatusRetried)

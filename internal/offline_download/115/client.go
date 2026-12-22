@@ -3,6 +3,7 @@ package _115
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
@@ -106,7 +107,7 @@ func (p *Cloud115) Status(task *tool.DownloadTask) (*tool.Status, error) {
 		return nil, fmt.Errorf("unsupported storage driver for offline download, only 115 Cloud is supported")
 	}
 
-	tasks, err := driver115.OfflineList(context.Background())
+	tasks, err := driver115.OfflineList(task.Ctx())
 	if err != nil {
 		return nil, err
 	}
@@ -125,13 +126,12 @@ func (p *Cloud115) Status(task *tool.DownloadTask) (*tool.Status, error) {
 			s.Completed = t.IsDone()
 			s.TotalBytes = t.Size
 			if t.IsFailed() {
-				s.Err = fmt.Errorf(t.GetStatus())
+				s.Err = fmt.Errorf("%s", t.GetStatus())
 			}
 			return s, nil
 		}
 	}
-	s.Err = fmt.Errorf("the task has been deleted")
-	return nil, nil
+	return tool.MissingOfflineTaskStatus(task, time.Now()), nil
 }
 
 var _ tool.Tool = (*Cloud115)(nil)
