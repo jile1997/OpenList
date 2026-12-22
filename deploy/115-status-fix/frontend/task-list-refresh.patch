@@ -1,0 +1,316 @@
+From 8dfb698afae76fd1fb52fe79875b06a6d3ab2687 Mon Sep 17 00:00:00 2001
+From: jile1997 <1154416769@qq.com>
+Date: Tue, 22 Dec 2026 05:59:25 +0000
+Subject: [PATCH 1/2] fix(tasks): refresh completed task lists automatically
+
+Poll both running and completed panels and dispose timers on navigation. Add a browser regression fixture and a versioned frontend packaging script with pinned translations.
+
+Co-authored-by: Codex <267193182+codex@users.noreply.github.com>
+---
+ docs/task-refresh-fix.md         |  21 ++++
+ scripts/build-task-refresh.sh    |  32 ++++++
+ scripts/test-task-refresh.mjs    | 177 +++++++++++++++++++++++++++++++
+ src/pages/manage/tasks/Tasks.tsx |   8 +-
+ 4 files changed, 234 insertions(+), 4 deletions(-)
+ create mode 100644 docs/task-refresh-fix.md
+ create mode 100755 scripts/build-task-refresh.sh
+ create mode 100644 scripts/test-task-refresh.mjs
+
+diff --git a/docs/task-refresh-fix.md b/docs/task-refresh-fix.md
+new file mode 100644
+index 0000000..357cbf4
+--- /dev/null
++++ b/docs/task-refresh-fix.md
+@@ -0,0 +1,21 @@
++# Refresh terminal task lists
++
++Base: v4.2.5 (`cbc6c2a5ac70bb1cb4b131423b0f27b760d1400a`).
++
++The task page rendered running and completed panels together, but polled only the running panel. A task that succeeded or failed disappeared from running while completed retained its initial response until a manual refresh. Both panels now use the existing two-second refresh interval, disposed on navigation. Download and transfer panels share this behavior.
++
++## Verification
++
++`scripts/test-task-refresh.mjs` runs a real browser against an isolated local frontend, intercepts every API request with synthetic responses, and blocks non-local asset traffic. It simulates running tasks becoming succeeded and failed, checks that both appear without a click, and checks that task requests stop after navigating away. It does not submit, retry or delete real tasks.
++
++Start Vite locally, then run the script with an installed Playwright module and Chromium. `PLAYWRIGHT_MODULE`, `BROWSER_EXECUTABLE`, `TEST_OUTPUT`, and `VIEWPORT_WIDTH` can select the local runtime and evidence directory. The second positional argument is the loopback frontend URL; the first labels the report.
++
++Observed baseline: completed endpoint fetched once, terminal rows absent. Fixed: completed endpoint fetched three times over the observation window, both terminal rows present, no page errors; polling stops on navigation.
++
++Production build passes. TypeScript reports seven diagnostics already present on the unmodified v4.2.5 source with the same frozen dependencies; this patch adds none. These involve Monaco declarations, archive preview and storage editor props, outside the task refresh change.
++
++## Package
++
++Commit source first, then run `scripts/build-task-refresh.sh` with Node 24 and pnpm 11.20.0 (or `PNPM_BIN` pointing to that version). It verifies the official v4.2.5 translations, preserves English sources and includes Simplified/Traditional Chinese. Artifacts and the frontend revision/checksum are under `.test/releases/<commit>/`.
++
++Pass the archive, checksum and revision to the backend's `deploy/115-status-fix/build.sh`; a backend-only image with the original frontend does not contain this fix. Production deployment and real 115 acceptance remain separate. This fixes task management lists; it does not make an already-open file browser directory auto-refresh.
+diff --git a/scripts/build-task-refresh.sh b/scripts/build-task-refresh.sh
+new file mode 100755
+index 0000000..fb9bcae
+--- /dev/null
++++ b/scripts/build-task-refresh.sh
+@@ -0,0 +1,32 @@
++#!/usr/bin/env bash
++set -euo pipefail
++repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
++cd "$repo"
++revision=$(git rev-parse HEAD)
++out="$repo/.test/releases/${revision:0:8}"
++cache="${XDG_CACHE_HOME:-$HOME/.cache}/openlist-build"
++pnpm_bin="${PNPM_BIN:-pnpm}"
++if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
++  echo 'Commit tracked frontend source changes before building.' >&2
++  exit 1
++fi
++if [[ $("$pnpm_bin" --version) != 11.20.0 ]]; then
++  echo 'Use pnpm 11.20.0 as specified by packageManager.' >&2
++  exit 1
++fi
++mkdir -p "$cache" "$out"
++archive="$cache/i18n-v4.2.5.tar.gz"
++if [[ ! -f "$archive" ]]; then
++  curl --fail --location --retry 2 --max-time 120 \
++    https://github.com/OpenListTeam/OpenList-Frontend/releases/download/v4.2.5/i18n.tar.gz \
++    --output "$archive"
++fi
++printf '%s  %s\n' 069c9a01297c6833760a57f2179b06161cb956e81df991d6d2c157a468cf76cf "$archive" | sha256sum --check --status
++tar --no-same-owner --exclude='./en' --exclude='en' -xzf "$archive" -C src/lang
++node scripts/i18n.mjs
++"$pnpm_bin" install --frozen-lockfile
++"$pnpm_bin" run build
++tar -czf "$out/frontend.tar.gz" -C dist .
++printf '%s\n' "$revision" > "$out/source-revision.txt"
++sha256sum "$out/frontend.tar.gz" > "$out/SHA256SUMS"
++printf 'Frontend archive: %s\n' "$out/frontend.tar.gz"
+diff --git a/scripts/test-task-refresh.mjs b/scripts/test-task-refresh.mjs
+new file mode 100644
+index 0000000..39944ee
+--- /dev/null
++++ b/scripts/test-task-refresh.mjs
+@@ -0,0 +1,177 @@
++import assert from "node:assert/strict"
++const { chromium } = await import(
++  process.env.PLAYWRIGHT_MODULE ?? "playwright-core"
++)
++import fs from "node:fs"
++const output = process.env.TEST_OUTPUT ?? ".test/task-refresh"
++fs.mkdirSync(output, { recursive: true })
++const stage = process.argv[2] ?? "refresh",
++  url = process.argv[3] ?? "http://127.0.0.1:15174"
++assert(
++  ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname),
++  "Only isolated loopback targets are allowed",
++)
++const browser = await chromium.launch({
++  headless: true,
++  executablePath: process.env.BROWSER_EXECUTABLE,
++  args: ["--no-sandbox"],
++})
++const context = await browser.newContext({
++  viewport: { width: Number(process.env.VIEWPORT_WIDTH ?? 1440), height: 1000 },
++  locale: "en-US",
++})
++const page = await context.newPage()
++const errors = [],
++  counts = {},
++  requests = []
++let terminal = false
++page.on("pageerror", (e) => errors.push(e.message))
++await context.addInitScript(() => {
++  localStorage.setItem("token", "isolated-fixture")
++  localStorage.setItem("lang", "en")
++})
++const task = (id, state) => ({
++  id,
++  name: `download https://example.invalid/${id}.zip to (/fixture)`,
++  creator: "Fixture",
++  creator_role: 2,
++  state,
++  status:
++    state === 2
++      ? "Fixture succeeded"
++      : state === 7
++        ? "Fixture failed"
++        : "Fixture running",
++  progress: state === 2 ? 100 : 10,
++  start_time: "2026-12-22T05:00:00Z",
++  end_time: state === 1 ? null : "2026-12-22T05:00:10Z",
++  total_bytes: 1024,
++  error: state === 7 ? "FIXTURE_FAILURE" : "",
++})
++await context.route("**/*", async (route) => {
++  const req = route.request(),
++    u = new URL(req.url())
++  if (u.pathname.startsWith("/api/")) {
++    const path = u.pathname
++    counts[path] = (counts[path] ?? 0) + 1
++    requests.push({ path, method: req.method() })
++    let data = {}
++    if (path === "/api/me")
++      data = {
++        id: 1,
++        username: "Fixture",
++        role: 2,
++        permission: 65535,
++        base_path: "/",
++        disabled: false,
++        otp: false,
++      }
++    else if (path === "/api/public/settings")
++      data = {
++        site_title: "OpenList fixture",
++        version: "v4.2.5",
++        allow_indexed: "false",
++      }
++    else if (path.startsWith("/api/task/")) {
++      if (
++        ![
++          "/api/task/offline_download/undone",
++          "/api/task/offline_download/done",
++          "/api/task/offline_download_transfer/undone",
++          "/api/task/offline_download_transfer/done",
++        ].includes(path)
++      )
++        throw Error("MUTATING_OR_UNEXPECTED_TASK_ENDPOINT")
++      data =
++        path === "/api/task/offline_download/undone"
++          ? terminal
++            ? []
++            : [task("fixture-success", 1), task("fixture-failure", 1)]
++          : path === "/api/task/offline_download/done"
++            ? terminal
++              ? [task("fixture-success", 2), task("fixture-failure", 7)]
++              : []
++            : []
++    }
++    return route.fulfill({
++      status: 200,
++      contentType: "application/json",
++      headers: {
++        "Access-Control-Allow-Origin": "*",
++        "Access-Control-Allow-Headers": "*",
++        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
++      },
++      body: JSON.stringify({ code: 200, message: "success", data }),
++    })
++  }
++  if (u.origin !== new URL(url).origin) return route.abort()
++  return route.continue()
++})
++try {
++  await page.goto(url + "/@manage/tasks/offline_download")
++  await page
++    .getByText("https://example.invalid/fixture-success.zip", { exact: true })
++    .first()
++    .waitFor({ timeout: 40000 })
++  await page.screenshot({
++    path: `${output}/${stage}-running.png`,
++    fullPage: true,
++  })
++  const before = { ...counts }
++  terminal = true
++  await page.waitForTimeout(5200)
++  const text = await page.locator("body").innerText()
++  await page.screenshot({
++    path: `${output}/${stage}-terminal.png`,
++    fullPage: true,
++  })
++  await page.getByRole("link", { name: "Profile", exact: true }).click()
++  await page.waitForTimeout(300)
++  const stopped = { ...counts }
++  await page.waitForTimeout(2400)
++  for (const path of Object.keys(stopped).filter((path) =>
++    path.startsWith("/api/task/"),
++  ))
++    assert.equal(
++      counts[path],
++      stopped[path],
++      "Polling must stop after leaving the task page",
++    )
++  const report = {
++    stage,
++    before,
++    after: counts,
++    successVisible: text.includes(
++      "https://example.invalid/fixture-success.zip",
++    ),
++    failureVisible: text.includes(
++      "https://example.invalid/fixture-failure.zip",
++    ),
++    errors,
++    requests,
++    body: text,
++  }
++  fs.writeFileSync(`${output}/${stage}.json`, JSON.stringify(report, null, 2))
++  assert(
++    report.successVisible && report.failureVisible,
++    "Both success and failure must appear without a manual refresh",
++  )
++  assert.equal(errors.length, 0, JSON.stringify(errors))
++  assert(
++    counts["/api/task/offline_download/done"] >
++      before["/api/task/offline_download/done"],
++    "Completed tasks must be polled",
++  )
++  console.log(
++    JSON.stringify({
++      stage,
++      before,
++      after: counts,
++      successVisible: report.successVisible,
++      failureVisible: report.failureVisible,
++      errors,
++    }),
++  )
++} finally {
++  await browser.close()
++}
+diff --git a/src/pages/manage/tasks/Tasks.tsx b/src/pages/manage/tasks/Tasks.tsx
+index c41d791..cd54275 100644
+--- a/src/pages/manage/tasks/Tasks.tsx
++++ b/src/pages/manage/tasks/Tasks.tsx
+@@ -152,10 +152,10 @@ export const Tasks = (props: TasksProps) => {
+     })
+   }
+   refresh()
+-  if (props.done === "undone") {
+-    const interval = setInterval(refresh, 2000)
+-    onCleanup(() => clearInterval(interval))
+-  }
++  // A running task can finish or fail without any interaction in this panel.
++  // Keep both lists current so terminal tasks appear as they leave undone.
++  const interval = setInterval(refresh, 2000)
++  onCleanup(() => clearInterval(interval))
+   const [clearDoneLoading, clearDone] = useFetch((): PEmptyResp =>
+     r.post(`/task/${props.type}/clear_done`),
+   )
+
+From 923acb372da95cc8bd449a5f3c2cf908d412b9cc Mon Sep 17 00:00:00 2001
+From: jile1997 <1154416769@qq.com>
+Date: Tue, 22 Dec 2026 06:02:48 +0000
+Subject: [PATCH 2/2] test(tasks): verify polling cleanup through mobile
+ navigation
+
+Open the mobile navigation drawer before leaving the task page in the browser fixture.
+
+Co-authored-by: Codex <267193182+codex@users.noreply.github.com>
+---
+ scripts/test-task-refresh.mjs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/test-task-refresh.mjs b/scripts/test-task-refresh.mjs
+index 39944ee..c5a4153 100644
+--- a/scripts/test-task-refresh.mjs
++++ b/scripts/test-task-refresh.mjs
+@@ -125,7 +125,11 @@ try {
+     path: `${output}/${stage}-terminal.png`,
+     fullPage: true,
+   })
+-  await page.getByRole("link", { name: "Profile", exact: true }).click()
++  const profile = page.getByRole("link", { name: "Profile", exact: true })
++  if (!(await profile.isVisible())) {
++    await page.getByRole("button", { name: "menu", exact: true }).click()
++  }
++  await profile.click()
+   await page.waitForTimeout(300)
+   const stopped = { ...counts }
+   await page.waitForTimeout(2400)

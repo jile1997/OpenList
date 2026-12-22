@@ -3,6 +3,8 @@
 Base: upstream v4.2.5, commit `cc87e88f038a5a27c8782afc7b66a3c1a3cdcb77`.
 Related upstream report: https://github.com/OpenListTeam/OpenList/issues/2954.
 
+The companion frontend source changes are backed up in [frontend/task-list-refresh.patch](frontend/task-list-refresh.patch). See [frontend/README.md](frontend/README.md) for reconstruction and version/compatibility boundaries. This is a v4.2.5 deployment hotfix, not a v4.2.10 upgrade.
+
 ## Behavior
 
 - Both 115 Cloud and 115 Open return a non-null waiting status while a new task becomes visible (up to one minute). A missing task after the grace period reports an unknown outcome, never successful completion or confirmed deletion.
